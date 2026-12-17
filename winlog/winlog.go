@@ -101,22 +101,38 @@ func DefaultSubscribeConfig() (*SubscribeConfig, error) {
 // publisherCache is a cache of Handles for publisher metadata to avoid
 // expensive Windows API calls. Pass in an empty map on the first call. Once
 // you've finished using GetRenderedEvents, pass all the contained values to Close.
+//
+// This is a convenience wrapper that calls GetRenderedEventsWithTimeout with a
+// reasonable 2-second timeout.
 func GetRenderedEvents(config *SubscribeConfig, publisherCache map[string]windows.Handle, resultSet windows.Handle, maxEvents int, locale uint32) ([]string, error) {
+	return GetRenderedEventsWithTimeout(2*time.Second, config, publisherCache, resultSet, maxEvents, locale)
+}
+
+// GetRenderedEventsWithTimeout iterates over a subscription or query result set
+// up to a configurable maximum and returns the rendered events as a slice of
+// UTF8 formatted XML strings. timeout is the maximum time to wait for the
+// first event handles. A non-positive timeout performs a non-blocking check.
+// When the timeout expires before events are available, the returned error
+// wraps windows.ERROR_TIMEOUT. publisherCache is a cache of Handles for
+// publisher metadata to avoid expensive Windows API calls. Pass in an empty map
+// on the first call. Once you've finished using GetRenderedEventsWithTimeout,
+// pass all the contained values to Close.
+func GetRenderedEventsWithTimeout(timeout time.Duration, config *SubscribeConfig, publisherCache map[string]windows.Handle, resultSet windows.Handle, maxEvents int, locale uint32) ([]string, error) {
 	var events = make([]windows.Handle, maxEvents)
 	var returned uint32
 
 	// Get handles to events from the result set.
 	err := wevtapi.EvtNext(
-		resultSet,           // Handle to query or subscription result set.
-		uint32(len(events)), // The number of events to attempt to retrieve.
-		&events[0],          // Pointer to the array of event handles.
-		2000,                // Timeout in milliseconds to wait.
-		0,                   // Reserved. Must be zero.
-		&returned)           // The number of handles in the array that are set by the API.
+		resultSet,                 // Handle to query or subscription result set.
+		uint32(len(events)),       // The number of events to attempt to retrieve.
+		&events[0],                // Pointer to the array of event handles.
+		evtTimeoutMillis(timeout), // Timeout in milliseconds to wait.
+		0,                         // Reserved. Must be zero.
+		&returned)                 // The number of handles in the array that are set by the API.
 	if err == windows.ERROR_NO_MORE_ITEMS {
 		return nil, err
 	} else if err != nil {
-		return nil, fmt.Errorf("wevtapi.EvtNext failed: %v", err)
+		return nil, fmt.Errorf("wevtapi.EvtNext failed: %w", err)
 	}
 
 	// Event handles must be closed after they are returned by EvtNext whether or not we use them.
@@ -156,6 +172,24 @@ func GetRenderedEvents(config *SubscribeConfig, publisherCache map[string]window
 	}
 
 	return renderedEvents, err
+}
+
+// evtTimeoutMillis converts timeout to the millisecond value that EvtNext
+// expects. EvtNext waits without limit for windows.INFINITE, so the result is
+// clamped below it. A non-positive timeout maps to 0 and a positive timeout
+// below one millisecond maps to 1.
+func evtTimeoutMillis(timeout time.Duration) uint32 {
+	if timeout <= 0 {
+		return 0
+	}
+	ms := timeout.Milliseconds()
+	if ms == 0 {
+		return 1
+	}
+	if ms >= windows.INFINITE {
+		return windows.INFINITE - 1
+	}
+	return uint32(ms)
 }
 
 // RenderFragment renders a Windows Event Log fragment according to the specified flag.
